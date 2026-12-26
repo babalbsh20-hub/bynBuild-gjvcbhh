@@ -1,0 +1,98 @@
+name: Build customer Flutter ZIP into APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: Firestore build job ID
+        required: true
+        type: string
+      source_url:
+        description: Temporary signed URL for the uploaded ZIP
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout builder repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install publishing script dependencies
+        run: npm install --omit=dev
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Validate inputs and download customer project
+        env:
+          SOURCE_URL: ${{ inputs.source_url }}
+        run: |
+          set -euo pipefail
+          test -n "${{ inputs.job_id }}"
+          test -n "$SOURCE_URL"
+          mkdir -p customer_project
+          curl --fail --show-error --location --retry 3 "$SOURCE_URL" --output /tmp/customer.zip
+          unzip -tq /tmp/customer.zip
+          unzip -q /tmp/customer.zip -d customer_project
+          PUBSPEC="$(find customer_project -maxdepth 4 -name pubspec.yaml -print -quit)"
+          if [ -z "$PUBSPEC" ]; then
+            echo 'خطأ: ملف ZIP يجب أن يحتوي مشروع Flutter وفيه pubspec.yaml'
+            exit 1
+          fi
+          PROJECT_DIR="$(dirname "$PUBSPEC")"
+          if [ "$PROJECT_DIR" != "customer_project" ]; then
+            shopt -s dotglob
+            cp -a "$PROJECT_DIR"/. customer_project/
+          fi
+          cd customer_project
+          flutter create --platforms=android .
+          flutter pub get
+
+      - name: Mark build as running
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          FIREBASE_STORAGE_BUCKET: ${{ secrets.FIREBASE_STORAGE_BUCKET }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: node scripts/update-build.js building
+
+      - name: Build release APK
+        run: |
+          set -euo pipefail
+          cd customer_project
+          flutter build apk --release
+          test -s build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Publish APK to Firebase Storage
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          FIREBASE_STORAGE_BUCKET: ${{ secrets.FIREBASE_STORAGE_BUCKET }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: |
+          cp customer_project/build/app/outputs/flutter-apk/app-release.apk /tmp/app-release.apk
+          node scripts/publish-apk.js
+
+      - name: Mark build failed if a previous step failed
+        if: failure()
+        env:
+          FIREBASE_SERVICE_ACCOUNT_JSON: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_JSON }}
+          FIREBASE_STORAGE_BUCKET: ${{ secrets.FIREBASE_STORAGE_BUCKET }}
+          FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
+          JOB_ID: ${{ inputs.job_id }}
+        run: node scripts/update-build.js failed || true
